@@ -1,20 +1,20 @@
 /** Agenda: tareas, eventos/recordatorios y notas por día. */
 import { Hono } from 'hono';
-import type { DB } from '../db';
+import { one, many, iso, type DB } from '../db';
 import { requireAccess, type Env } from '../auth';
 import { encrypt, decrypt, encryptJson, decryptJson, newId } from '../crypto';
 import { itemSchema, itemPatchSchema, dateStr, zodMessage } from '../validation';
 
 interface ItemRow {
   id: string; kind: 'task' | 'event'; date: string | null; time: string | null;
-  done: number; priority: number; reminder: number; data_enc: string; created_at: string; updated_at: string;
+  done: boolean; priority: boolean; reminder: boolean; data_enc: string; created_at: unknown; updated_at: unknown;
 }
 
 function toItem(r: ItemRow) {
   const data = decryptJson<{ title: string; notes: string }>(r.data_enc);
   return {
     id: r.id, kind: r.kind, date: r.date, time: r.time, done: !!r.done, priority: !!r.priority, reminder: !!r.reminder,
-    title: data.title, notes: data.notes, createdAt: r.created_at, updatedAt: r.updated_at,
+    title: data.title, notes: data.notes, createdAt: iso(r.created_at), updatedAt: iso(r.updated_at),
   };
 }
 
@@ -22,28 +22,31 @@ export function plannerRoutes(db: DB) {
   const r = new Hono<Env>();
   r.use('*', requireAccess(db));
 
+  const priorityCount = async (uid: string, date: string, exceptId = '') =>
+    (await one<{ n: number }>(db, `SELECT count(*)::int AS n FROM items WHERE user_id=$1 AND date=$2 AND priority AND id<>$3`, [uid, date, exceptId]))!.n;
+
   /** ?from=&to= (inclusive). Incluye también tareas sin fecha si undated=1. */
-  r.get('/items', (c) => {
+  r.get('/items', async (c) => {
     const user = c.get('user');
     const from = dateStr.safeParse(c.req.query('from'));
     const to = dateStr.safeParse(c.req.query('to'));
     if (!from.success || !to.success) return c.json({ error: 'Rango de fechas inválido.' }, 400);
-    const rows = db.prepare(
-      `SELECT * FROM items WHERE user_id = ? AND ((date BETWEEN ? AND ?) ${c.req.query('undated') === '1' ? 'OR date IS NULL' : ''})
+    const rows = await many<ItemRow>(db,
+      `SELECT * FROM items WHERE user_id = $1 AND ((date BETWEEN $2 AND $3) ${c.req.query('undated') === '1' ? 'OR date IS NULL' : ''})
        ORDER BY date IS NULL, date, time IS NULL, time, created_at`,
-    ).all(user.id, from.data, to.data) as ItemRow[];
+      [user.id, from.data, to.data]);
     return c.json({ items: rows.map(toItem) });
   });
 
   /** Próximos eventos y recordatorios (desde hoy). */
-  r.get('/upcoming', (c) => {
+  r.get('/upcoming', async (c) => {
     const user = c.get('user');
     const from = dateStr.safeParse(c.req.query('from'));
     if (!from.success) return c.json({ error: 'Fecha inválida.' }, 400);
-    const rows = db.prepare(
-      `SELECT * FROM items WHERE user_id = ? AND date >= ? AND done = 0 AND (kind = 'event' OR reminder = 1)
+    const rows = await many<ItemRow>(db,
+      `SELECT * FROM items WHERE user_id = $1 AND date >= $2 AND NOT done AND (kind = 'event' OR reminder)
        ORDER BY date, time IS NULL, time LIMIT 5`,
-    ).all(user.id, from.data) as ItemRow[];
+      [user.id, from.data]);
     return c.json({ items: rows.map(toItem) });
   });
 
@@ -52,44 +55,42 @@ export function plannerRoutes(db: DB) {
     const parsed = itemSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: zodMessage(parsed.error) }, 400);
     const d = parsed.data;
-    if (d.priority && d.date) {
-      const n = (db.prepare(`SELECT COUNT(*) n FROM items WHERE user_id=? AND date=? AND priority=1`).get(user.id, d.date) as { n: number }).n;
-      if (n >= 3) return c.json({ error: 'Ya tenés tres prioridades para ese día. Elegí cuál cambiar.' }, 409);
+    if (d.priority && d.date && (await priorityCount(user.id, d.date)) >= 3) {
+      return c.json({ error: 'Ya tenés tres prioridades para ese día. Elegí cuál cambiar.' }, 409);
     }
-    const id = newId();
-    db.prepare(
-      `INSERT INTO items (id, user_id, kind, date, time, done, priority, reminder, data_enc) VALUES (?,?,?,?,?,?,?,?,?)`,
-    ).run(id, user.id, d.kind, d.date, d.time, +d.done, +d.priority, +d.reminder, encryptJson({ title: d.title, notes: d.notes }));
-    return c.json({ item: toItem(db.prepare('SELECT * FROM items WHERE id = ?').get(id) as ItemRow) }, 201);
+    const row = await one<ItemRow>(db,
+      `INSERT INTO items (id, user_id, kind, date, time, done, priority, reminder, data_enc) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+      [newId(), user.id, d.kind, d.date, d.time, d.done, d.priority, d.reminder, encryptJson({ title: d.title, notes: d.notes })]);
+    return c.json({ item: toItem(row!) }, 201);
   });
 
   r.patch('/items/:id', async (c) => {
     const user = c.get('user');
-    const row = db.prepare('SELECT * FROM items WHERE id = ? AND user_id = ?').get(c.req.param('id'), user.id) as ItemRow | undefined;
+    const row = await one<ItemRow>(db, 'SELECT * FROM items WHERE id = $1 AND user_id = $2', [c.req.param('id'), user.id]);
     if (!row) return c.json({ error: 'No encontrado.' }, 404);
     const parsed = itemPatchSchema.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return c.json({ error: zodMessage(parsed.error) }, 400);
     const cur = toItem(row);
     const next = { ...cur, ...parsed.data };
-    if (next.priority && next.date && (!cur.priority || cur.date !== next.date)) {
-      const n = (db.prepare(`SELECT COUNT(*) n FROM items WHERE user_id=? AND date=? AND priority=1 AND id<>?`).get(user.id, next.date, row.id) as { n: number }).n;
-      if (n >= 3) return c.json({ error: 'Ya tenés tres prioridades para ese día.' }, 409);
+    if (next.priority && next.date && (!cur.priority || cur.date !== next.date) && (await priorityCount(user.id, next.date, row.id)) >= 3) {
+      return c.json({ error: 'Ya tenés tres prioridades para ese día.' }, 409);
     }
-    db.prepare(
-      `UPDATE items SET kind=?, date=?, time=?, done=?, priority=?, reminder=?, data_enc=?, updated_at=datetime('now') WHERE id=? AND user_id=?`,
-    ).run(next.kind, next.date, next.time, +next.done, +next.priority, +next.reminder, encryptJson({ title: next.title, notes: next.notes }), row.id, user.id);
-    return c.json({ item: toItem(db.prepare('SELECT * FROM items WHERE id = ?').get(row.id) as ItemRow) });
+    const updated = await one<ItemRow>(db,
+      `UPDATE items SET kind=$1, date=$2, time=$3, done=$4, priority=$5, reminder=$6, data_enc=$7, updated_at=now()
+       WHERE id=$8 AND user_id=$9 RETURNING *`,
+      [next.kind, next.date, next.time, next.done, next.priority, next.reminder, encryptJson({ title: next.title, notes: next.notes }), row.id, user.id]);
+    return c.json({ item: toItem(updated!) });
   });
 
-  r.delete('/items/:id', (c) => {
-    const n = db.prepare('DELETE FROM items WHERE id = ? AND user_id = ?').run(c.req.param('id'), c.get('user').id).changes;
+  r.delete('/items/:id', async (c) => {
+    const n = (await db.query('DELETE FROM items WHERE id = $1 AND user_id = $2', [c.req.param('id'), c.get('user').id])).rowCount;
     return n ? c.json({ ok: true }) : c.json({ error: 'No encontrado.' }, 404);
   });
 
-  r.get('/notes/:date', (c) => {
+  r.get('/notes/:date', async (c) => {
     const d = dateStr.safeParse(c.req.param('date'));
     if (!d.success) return c.json({ error: 'Fecha inválida.' }, 400);
-    const row = db.prepare('SELECT text_enc FROM day_notes WHERE user_id = ? AND date = ?').get(c.get('user').id, d.data) as { text_enc: string } | undefined;
+    const row = await one<{ text_enc: string }>(db, 'SELECT text_enc FROM day_notes WHERE user_id = $1 AND date = $2', [c.get('user').id, d.data]);
     return c.json({ date: d.data, text: row ? decrypt(row.text_enc) : '' });
   });
 
@@ -98,10 +99,11 @@ export function plannerRoutes(db: DB) {
     const body = await c.req.json().catch(() => null) as { text?: unknown } | null;
     if (!d.success || typeof body?.text !== 'string' || body.text.length > 20000) return c.json({ error: 'Datos inválidos.' }, 400);
     const uid = c.get('user').id;
-    if (!body.text.trim()) db.prepare('DELETE FROM day_notes WHERE user_id=? AND date=?').run(uid, d.data);
-    else db.prepare(
-      `INSERT INTO day_notes (user_id, date, text_enc) VALUES (?,?,?) ON CONFLICT(user_id, date) DO UPDATE SET text_enc=excluded.text_enc, updated_at=datetime('now')`,
-    ).run(uid, d.data, encrypt(body.text));
+    if (!body.text.trim()) await db.query('DELETE FROM day_notes WHERE user_id=$1 AND date=$2', [uid, d.data]);
+    else await db.query(
+      `INSERT INTO day_notes (user_id, date, text_enc) VALUES ($1,$2,$3)
+       ON CONFLICT (user_id, date) DO UPDATE SET text_enc=excluded.text_enc, updated_at=now()`,
+      [uid, d.data, encrypt(body.text)]);
     return c.json({ ok: true });
   });
 

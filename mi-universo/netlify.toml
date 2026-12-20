@@ -1,0 +1,35 @@
+# Despliegue en Netlify: frontend estático (dist/) + API como función serverless.
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+[build.environment]
+  NODE_VERSION = "22"
+
+[functions]
+  directory = "netlify/functions"
+  node_bundler = "esbuild"
+  # all-the-cities lee su archivo de datos (cities.pbf) desde su propia carpeta:
+  # se copia entero en lugar de empaquetarlo.
+  external_node_modules = ["all-the-cities"]
+  # PGlite (Postgres embebido) es sólo para desarrollo local y pruebas: no se sube.
+  included_files = ["!node_modules/@electric-sql/pglite/**"]
+
+# La API la atiende la función "api" (ver su config.path = /api/*).
+# Todo lo demás es la app React (SPA).
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
+
+[[headers]]
+  for = "/assets/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"
+    X-Frame-Options = "DENY"

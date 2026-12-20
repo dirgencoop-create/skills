@@ -13,9 +13,11 @@ if (!email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
   console.error('Uso: npm run grant-access -- email@dominio.com [--revoke]');
   process.exit(1);
 }
-const db = openDb();
+const db = await openDb();
 if (flag === '--revoke') {
-  console.log(`Accesos revocados: ${revokeByEmail(db, email, 'manual-revoke')}`);
+  console.log(`Accesos revocados: ${await revokeByEmail(db, email, 'manual-revoke')}`);
 } else {
-  console.log(`Acceso para ${email}: ${grantAccess(db, { email, source: 'manual', note: 'grant-access script' })}`);
+  console.log(`Acceso para ${email}: ${await grantAccess(db, { email, source: 'manual', note: 'grant-access script' })}`);
 }
+
+await db.close();

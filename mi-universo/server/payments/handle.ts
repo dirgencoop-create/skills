@@ -8,7 +8,7 @@ export interface HandleOptions {
   acceptTestEvents: boolean;
 }
 
-export function handlePaymentEvent(db: DB, source: string, ev: PaymentEvent, opts: HandleOptions): string {
+export async function handlePaymentEvent(db: DB, source: string, ev: PaymentEvent, opts: HandleOptions): Promise<string> {
   if (ev.kind === 'ignored') return `ignored:${ev.rawType ?? 'unknown'}`;
   if (ev.isTest && !opts.acceptTestEvents) return 'test-event-recorded-not-applied';
   if (!ev.orderId) return 'error:missing-order-id';
@@ -18,8 +18,8 @@ export function handlePaymentEvent(db: DB, source: string, ev: PaymentEvent, opt
     if (opts.productIds.length && !ev.productIds.some((p) => opts.productIds.includes(p))) {
       return 'ignored:other-product';
     }
-    return `granted:${grantAccess(db, { email: ev.email, source, orderId: ev.orderId })}`;
+    return `granted:${await grantAccess(db, { email: ev.email, source, orderId: ev.orderId })}`;
   }
-  const n = revokeByOrder(db, source, ev.orderId, ev.kind);
+  const n = await revokeByOrder(db, source, ev.orderId, ev.kind);
   return `revoked:${n}`;
 }

@@ -12,7 +12,9 @@ if (fs.existsSync(envFile)) {
   }
 }
 
-const isProd = process.env.NODE_ENV === 'production';
+// En Netlify (fuera de `netlify dev`) siempre se comporta como producción.
+const onNetlify = (!!process.env.NETLIFY || !!process.env.AWS_LAMBDA_FUNCTION_NAME) && !process.env.NETLIFY_DEV;
+const isProd = process.env.NODE_ENV === 'production' || onNetlify;
 const isTest = process.env.VITEST === 'true' || process.env.NODE_ENV === 'test';
 const dataDir = path.resolve(process.env.DATA_DIR ?? '.data');
 
@@ -43,7 +45,7 @@ export const config = {
   port: Number(process.env.PORT ?? 8787),
   appUrl: process.env.APP_URL ?? 'http://localhost:5173',
   dataDir,
-  databaseFile: process.env.DATABASE_FILE ?? path.join(dataDir, 'mi-universo.sqlite'),
+  databaseUrl: process.env.DATABASE_URL || process.env.NETLIFY_DATABASE_URL || null,
   encryptionKey: loadKey(),
   sessionDays: Number(process.env.SESSION_DAYS ?? 60),
   checkoutUrl: process.env.CHECKOUT_URL || null,

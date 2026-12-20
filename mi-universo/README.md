@@ -14,6 +14,9 @@ cp .env.example .env          # en desarrollo puede quedar casi vacío
 npm run dev                   # API en :8787 + web en http://localhost:5173
 ```
 
+En tu compu no hace falta instalar ninguna base: si `DATABASE_URL` está vacía se usa **PGlite**
+(un Postgres real embebido) guardado en `.data/pglite`. Es el mismo SQL que corre en Neon.
+
 Para usar la app sin pasar por un pago real, habilitá tu email a mano:
 
 ```bash
@@ -21,13 +24,16 @@ npm run grant-access -- tu@email.com            # habilitar
 npm run grant-access -- tu@email.com --revoke   # revocar
 ```
 
+(Con PGlite, corré el script con `npm run dev` detenido: PGlite admite un solo proceso a la vez.
+Con el servidor andando, o en producción, usá el endpoint de administración descripto abajo.)
+
 Otros comandos:
 
 ```bash
 npm test            # pruebas (motor astrológico + API)
 npm run typecheck   # TypeScript
 npm run build       # compila el frontend en dist/
-npm start           # producción: sirve API + dist/ en el puerto PORT
+npm start           # servidor Node propio (requiere DATABASE_URL); en Netlify no se usa
 ```
 
 ## Arquitectura
@@ -35,8 +41,8 @@ npm start           # producción: sirve API + dist/ en el puerto PORT
 | Capa | Tecnología | Por qué |
 |---|---|---|
 | Frontend | React 18 + Vite + TypeScript, CSS propio | Liviano, rápido, sin dependencias de UI pesadas |
-| Backend | Node + Hono | API pequeña, tipada y portable |
-| Base de datos | SQLite (better-sqlite3) | Un archivo, costo cero, suficiente para validar; migrable a Postgres |
+| Backend | Hono como Netlify Function (o Node en local) | API pequeña, tipada y portable |
+| Base de datos | Postgres: Neon en producción, PGlite en local y pruebas | Serverless (sin conexiones persistentes), plan gratis para validar |
 | Auth | Email + contraseña (scrypt), cookie de sesión httpOnly | Sin servicios externos ni costos |
 | Cálculo astral | astronomy-engine (MIT) + casas Placidus propias | Precisión ~1′ y licencia libre para uso comercial |
 | Zonas horarias | Luxon + tzdata de ICU | Husos y horario de verano históricos |
@@ -47,6 +53,7 @@ npm start           # producción: sirve API + dist/ en el puerto PORT
 shared/astro     motor astrológico (efemérides, casas, aspectos, luna, zonas horarias)
 shared/i18n      textos e interpretaciones (es; preparado para en/pt)
 server/          API, auth, cifrado, base de datos, pagos
+netlify/         funciones: api (todo /api/*) y cleanup (tarea diaria)
 src/             app React (landing, auth, panel, agenda, luna, diario, perfil)
 tests/           pruebas con vitest
 ```
@@ -69,7 +76,7 @@ relevante en astrología natal. Si más adelante querés Swiss Ephemeris, el cá
 ## Privacidad y seguridad
 - Datos de nacimiento, carta, diario, tareas y notas cifrados en reposo con AES‑256‑GCM (`DATA_ENCRYPTION_KEY`).
 - Contraseñas con scrypt; sesiones con token aleatorio guardado como hash; cookie httpOnly, SameSite=Lax, Secure en producción.
-- Protección CSRF por encabezado propio, CSP estricta, límite de intentos de login/registro.
+- Protección CSRF por encabezado propio, CSP estricta, límite de intentos de login/registro (guardado en la base, así funciona aunque cada pedido lo atienda una instancia distinta).
 - Cada consulta filtra por usuaria (probado: una usuaria no puede leer ni editar datos de otra).
 - Borrado de cuenta con todos sus datos desde el perfil.
 
@@ -85,21 +92,65 @@ Un `order.refunded` o `order.chargeback` revoca el acceso.
    eventos «Pago confirmado», «Reembolso» y «Contracargo».
 3. Copiar la **clave de firma** a `IMPULTIENDA_WEBHOOK_SECRET` (y opcionalmente el token a `IMPULTIENDA_WEBHOOK_TOKEN`).
 4. Tocar **«Probar»** en el endpoint y revisar el resultado:
-   `curl -H "Authorization: Bearer $ADMIN_TOKEN" https://TU-DOMINIO/api/admin/webhook-events`
+   `curl -H "Authorization: Bearer $ADMIN_TOKEN" https://TU-SITIO.netlify.app/api/admin/webhook-events`
    Los eventos de prueba se registran pero no habilitan acceso salvo `IMPULTIENDA_ACCEPT_TEST_EVENTS=true`.
 
 **Pendiente de confirmar:** la documentación pública de webhooks (impultienda.ar/docs/webhooks) no fue
 accesible desde el entorno de desarrollo. El adaptador acepta las variantes estándar de firma HMAC‑SHA256 y
 varias rutas para el email y la orden. Si la prueba devuelve `rejected:bad-signature` o `error:missing-email`,
 hay que ajustar `server/payments/impultienda.ts` al formato real (es un cambio chico y está cubierto por pruebas).
-Mientras tanto, `npm run grant-access` sirve como habilitación manual.
+Mientras tanto se puede habilitar a mano:
 
-Sin plan Max no hay webhooks: la alternativa es exportar ventas desde Impultienda y habilitar con `grant-access`.
+```bash
+curl -X POST https://TU-SITIO.netlify.app/api/admin/access \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "x-requested-with: mi-universo" \
+  -H "content-type: application/json" -d '{"email":"compradora@mail.com"}'
+# para revocar: -d '{"email":"compradora@mail.com","revoke":true}'
+```
 
-## Despliegue económico sugerido
-Un solo proceso Node con disco persistente: Railway, Render o Fly.io (≈ USD 5–7/mes) o un VPS chico.
-Configurar `NODE_ENV=production`, `DATA_ENCRYPTION_KEY`, `APP_URL`, `CHECKOUT_URL`, variables de Impultienda
-y `ADMIN_TOKEN`; ejecutar `npm run build` y `npm start`. Hacer backups del archivo SQLite (y guardar la clave aparte).
+Sin plan Max no hay webhooks: la alternativa es exportar ventas desde Impultienda y habilitar a mano (endpoint de arriba o `grant-access`).
+
+## Publicar en Netlify + Neon
+
+La app queda como sitio estático (`dist/`) + una función serverless que atiende `/api/*`
+(`netlify/functions/api.mts`) + una tarea programada diaria de limpieza (`cleanup.mts`).
+La configuración está en `netlify.toml`.
+
+**1. Base de datos en Neon** (neon.tech)
+- Crear un proyecto. Región sugerida: **AWS US East 2 (Ohio)**, la misma región por defecto de las
+  funciones de Netlify, para que cada consulta tarde lo menos posible.
+- En *Connect*, copiar la connection string (`postgresql://...`). Las tablas se crean solas en el
+  primer pedido (migraciones idempotentes en `server/db.ts`).
+- Alternativa: la integración **Neon** de Netlify crea la base y la variable `NETLIFY_DATABASE_URL`;
+  la app la reconoce sin más configuración.
+
+**2. Sitio en Netlify** (app.netlify.com → *Add new project → Import from Git*)
+- Repositorio: este. **Base directory: `mi-universo`** (build y publish se leen de `netlify.toml`).
+- *Site configuration → Environment variables* (nunca en el código):
+
+| Variable | Valor |
+|---|---|
+| `DATABASE_URL` | connection string de Neon (no hace falta si usaste la integración) |
+| `DATA_ENCRYPTION_KEY` | `openssl rand -base64 32` — **guardala aparte**: sin ella los datos cifrados no se recuperan |
+| `APP_URL` | `https://TU-SITIO.netlify.app` (o tu dominio) |
+| `CHECKOUT_URL` | link del checkout de Impultienda |
+| `ADMIN_TOKEN` | `openssl rand -hex 24` |
+| `IMPULTIENDA_WEBHOOK_SECRET` / `_TOKEN` | del endpoint de webhooks (ver arriba) |
+
+- Deploy. Comprobar: `https://TU-SITIO.netlify.app/api/health` debe responder `{"ok":true}`.
+  Si responde 503, el log de la función (*Logs → Functions → api*) dice qué falta.
+
+**3. Impultienda**: cargar `https://TU-SITIO.netlify.app/api/webhooks/impultienda` como endpoint y tocar «Probar».
+
+**Costos** (verificalos al contratar, cambian seguido): Netlify y Neon tienen planes gratuitos que alcanzan
+para validar el producto con las primeras clientas. Neon gratis «duerme» la base tras unos minutos sin uso:
+el primer pedido después de una pausa tarda un poco más (alrededor de un segundo). Si el tráfico crece,
+ambos tienen planes pagos mensuales: revisá los precios vigentes en sus sitios antes de pasarte.
+
+**Backups:** Neon guarda historial para restaurar a un punto anterior (la ventana depende del plan).
+Para una copia propia: `pg_dump "$DATABASE_URL" > backup.sql`.
+
+También funciona en cualquier servidor Node (`npm run build && npm start` con `DATABASE_URL`).
 
 ## Etapas
 - **Etapa 1 (esta entrega):** landing, registro/ingreso, datos de nacimiento, carta natal, perfil, panel,

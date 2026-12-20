@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import type { DB } from '../db';
+import { one, iso, type DB } from '../db';
 import { requireAccess, type Env } from '../auth';
 import { encryptJson, decryptJson } from '../crypto';
 import { birthSchema, zodMessage } from '../validation';
@@ -18,14 +18,14 @@ export function profileRoutes(db: DB) {
     return c.json({ places: searchPlaces(q) });
   });
 
-  r.get('/', (c) => {
+  r.get('/', async (c) => {
     const user = c.get('user');
-    const row = db.prepare('SELECT birth_enc, chart_enc, updated_at FROM profiles WHERE user_id = ?').get(user.id) as
-      { birth_enc: string; chart_enc: string; updated_at: string } | undefined;
+    const row = await one<{ birth_enc: string; chart_enc: string; updated_at: unknown }>(db,
+      'SELECT birth_enc, chart_enc, updated_at FROM profiles WHERE user_id = $1', [user.id]);
     if (!row) return c.json({ profile: null });
     const birth = decryptJson<StoredBirth>(row.birth_enc);
     const chart = decryptJson<NatalChart>(row.chart_enc);
-    return c.json({ profile: { birth, chart, interpretation: interpretChart(chart, birth.name, user.locale), updatedAt: row.updated_at } });
+    return c.json({ profile: { birth, chart, interpretation: interpretChart(chart, birth.name, user.locale), updatedAt: iso(row.updated_at) } });
   });
 
   r.put('/', async (c) => {
@@ -48,11 +48,11 @@ export function profileRoutes(db: DB) {
       return c.json({ error: `No pudimos calcular la carta: ${(e as Error).message}` }, 400);
     }
     const birth: StoredBirth = { name, date, time, place };
-    db.prepare(
-      `INSERT INTO profiles (user_id, birth_enc, chart_enc) VALUES (?,?,?)
-       ON CONFLICT(user_id) DO UPDATE SET birth_enc=excluded.birth_enc, chart_enc=excluded.chart_enc, updated_at=datetime('now')`,
-    ).run(user.id, encryptJson(birth), encryptJson(chart));
-    db.prepare('UPDATE users SET name = ? WHERE id = ?').run(name, user.id);
+    await db.query(
+      `INSERT INTO profiles (user_id, birth_enc, chart_enc) VALUES ($1,$2,$3)
+       ON CONFLICT (user_id) DO UPDATE SET birth_enc=excluded.birth_enc, chart_enc=excluded.chart_enc, updated_at=now()`,
+      [user.id, encryptJson(birth), encryptJson(chart)]);
+    await db.query('UPDATE users SET name = $1 WHERE id = $2', [name, user.id]);
     return c.json({ profile: { birth, chart, interpretation: interpretChart(chart, name, user.locale) } });
   });
 
